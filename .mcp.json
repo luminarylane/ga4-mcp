@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ga4": {
+      "command": "uvx",
+      "args": ["--from", "luminarylane-ga4-mcp", "luminarylane-ga4-mcp"],
+      "env": {
+        "GA4_CREDENTIALS_PATH": "/absolute/path/to/service-account.json"
+      }
+    }
+  }
+}

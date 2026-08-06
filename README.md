@@ -1,7 +1,7 @@
 # GA4 MCP Server
 
 [![MCP](https://img.shields.io/badge/MCP-1.0-blue)](https://modelcontextprotocol.io)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-green)](https://python.org)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-green)](https://python.org)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
 A Model Context Protocol (MCP) server that connects Claude Desktop (and other MCP clients) to the Google Analytics 4 Data API — run reports, view top pages, analyze traffic sources, check realtime users, and compare periods.
@@ -31,7 +31,7 @@ A Model Context Protocol (MCP) server that connects Claude Desktop (and other MC
 
 ### Prerequisites
 
-- Python 3.10+
+- Python 3.11+
 - A Google Cloud service account with GA4 access
 - Claude Desktop (or any MCP-compatible client)
 
@@ -44,11 +44,13 @@ A Model Context Protocol (MCP) server that connects Claude Desktop (and other MC
 
 ### Installation
 
+Run the published package without a global install:
+
 ```bash
-git clone https://github.com/luminarylane/ga4-mcp.git
-cd ga4-mcp
-pip install -r requirements.txt
+uvx --from luminarylane-ga4-mcp luminarylane-ga4-mcp
 ```
+
+The package is published on [PyPI](https://pypi.org/project/luminarylane-ga4-mcp/). Alternatively, install it with `pip install luminarylane-ga4-mcp`.
 
 ### Configuration
 
@@ -57,8 +59,8 @@ pip install -r requirements.txt
 {
   "mcpServers": {
     "ga4": {
-      "command": "python",
-      "args": ["/path/to/ga4-mcp/ga4_server.py"],
+      "command": "uvx",
+      "args": ["--from", "luminarylane-ga4-mcp", "luminarylane-ga4-mcp"],
       "env": {
         "GA4_CREDENTIALS_PATH": "/path/to/service_account_credentials.json",
         "GA4_PROPERTY_ID": "123456789"
@@ -75,7 +77,7 @@ pip install -r requirements.txt
 | `GA4_CREDENTIALS_PATH` | Yes | Path to service account JSON key file |
 | `GA4_PROPERTY_ID` | No | Default property ID (can also pass per-tool) |
 
-Alternatively, place `service_account_credentials.json` in the `ga4-mcp/` directory.
+For local development only, credential files may be stored in paths excluded by `.gitignore`; never commit them. Prefer the explicit environment-variable path above.
 
 ## Usage Examples
 
@@ -113,10 +115,11 @@ Check the [GA4 Dimensions & Metrics Explorer](https://developers.google.com/anal
 
 ## Contributing
 
-1. Fork the repo
-2. Create a feature branch (`git checkout -b feat/my-feature`)
-3. Make changes and test locally
-4. Submit a pull request
+See [CONTRIBUTING.md](CONTRIBUTING.md). Never commit service-account credentials or OAuth tokens.
+
+## Security
+
+Report vulnerabilities privately using [GitHub's private vulnerability reporting](SECURITY.md); do not include credentials in public issues.
 
 ## License
 
