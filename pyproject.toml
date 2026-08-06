@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "luminarylane-ga4-mcp"
+version = "1.0.1"
+description = "Google Analytics 4 tools for Model Context Protocol clients"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Luminary Lane" }]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "google-analytics-data>=0.18.0",
+  "google-analytics-admin>=0.22.0",
+  "google-auth>=2.0.0",
+  "mcp>=1.23.0,<2.0.0",
+  "sentry-sdk>=2.57.0",
+]
+
+[project.scripts]
+luminarylane-ga4-mcp = "ga4_server:main"
+
+[project.urls]
+Homepage = "https://github.com/luminarylane/ga4-mcp"
+Repository = "https://github.com/luminarylane/ga4-mcp.git"
+Issues = "https://github.com/luminarylane/ga4-mcp/issues"
+
+[tool.setuptools]
+py-modules = ["ga4_server"]

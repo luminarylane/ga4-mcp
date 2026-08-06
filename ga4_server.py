@@ -1,12 +1,12 @@
-"""GA4 MCP Server — Google Analytics Data API via MCP.
+"""GA4 MCP Server — Google Analytics Data API for Lane SENSE layer.
 
 Exposes GA4 reporting tools via MCP stdio transport. Auth via service account
-JSON key file. Includes rate limiting (token bucket) and exponential backoff
-retry on 429/5xx errors.
+(Phase 1) or OAuth refresh token (Phase 2). Includes rate limiting (token bucket)
+and exponential backoff retry on 429/5xx errors.
 
 Usage:
+    python ga4_server.py                           # stdio MCP server
     GA4_CREDENTIALS_PATH=/path/to/sa.json python ga4_server.py
-    GA4_PROPERTY_ID=123456789 python ga4_server.py
 """
 
 from __future__ import annotations
@@ -15,18 +15,22 @@ import asyncio
 import logging
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import sentry_sdk
 from mcp.server.fastmcp import FastMCP
 
 # The heavy Google client libraries — especially `google.analytics.data_v1beta`
 # (the generated gRPC/proto client) — are imported LAZILY via
-# _ensure_google_imports(). At module top level they delay the MCP stdio
-# `initialize` handshake by tens of seconds under cold-start contention.
-# Deferring them lets FastMCP answer the handshake immediately; the cost moves
-# to the first auth call. Every tool calls `_get_credentials()` before
-# constructing any GA4 type, so the loader populates all names below in time.
+# _ensure_google_imports(). At module top level they delayed the MCP stdio
+# `initialize` handshake by tens of seconds under cold-start contention (≈10 sense
+# MCP servers spawning at once on a 4-vCPU box), burning the sense agent's
+# wall-clock budget before its first tool call (#2063). Deferring them lets
+# FastMCP answer the handshake immediately; the cost moves to the first auth call,
+# overlapping the agent's reasoning. Every tool calls `_get_credentials()` (the
+# universal chokepoint) before constructing any GA4 type, so the loader there
+# populates all names below in time.
 BetaAnalyticsDataClient = None  # type: ignore[assignment]
 DateRange = Dimension = Metric = MetricType = OrderBy = None  # type: ignore[assignment]
 RunRealtimeReportRequest = RunReportRequest = RunReportResponse = None  # type: ignore[assignment]
@@ -34,37 +38,42 @@ DeadlineExceeded = GoogleAPICallError = InternalServerError = None  # type: igno
 ResourceExhausted = ServiceUnavailable = TooManyRequests = None  # type: ignore[assignment]
 service_account = None  # type: ignore[assignment]
 _RETRYABLE: tuple = ()  # populated by _ensure_google_imports()
+_GOOGLE_IMPORTS_READY: bool = False
 
 
 def _ensure_google_imports() -> None:
-    """Import the heavy Google client libraries on first use (idempotent)."""
+    """Import the heavy Google client libraries on first use (idempotent).
+
+    Called by `_get_credentials()` — which every tool path hits before building
+    any GA4 request type or entering the retry wrapper — so all names below
+    (including `_RETRYABLE`) are populated by the time they're referenced.
+    """
     global BetaAnalyticsDataClient, DateRange, Dimension, Metric, MetricType, OrderBy
     global RunRealtimeReportRequest, RunReportRequest, RunReportResponse
     global DeadlineExceeded, GoogleAPICallError, InternalServerError
     global ResourceExhausted, ServiceUnavailable, TooManyRequests
-    global service_account, _RETRYABLE
-    if BetaAnalyticsDataClient is not None:
+    global service_account, _RETRYABLE, _GOOGLE_IMPORTS_READY
+    if _GOOGLE_IMPORTS_READY:
         return
     from google.analytics.data_v1beta import BetaAnalyticsDataClient as _Client
-    from google.analytics.data_v1beta.types import (
-        DateRange as _DateRange,
-        Dimension as _Dimension,
-        Metric as _Metric,
-        MetricType as _MetricType,
-        OrderBy as _OrderBy,
-        RunRealtimeReportRequest as _RunRealtimeReportRequest,
-        RunReportRequest as _RunReportRequest,
-        RunReportResponse as _RunReportResponse,
-    )
-    from google.api_core.exceptions import (
-        DeadlineExceeded as _DeadlineExceeded,
-        GoogleAPICallError as _GoogleAPICallError,
-        InternalServerError as _InternalServerError,
-        ResourceExhausted as _ResourceExhausted,
-        ServiceUnavailable as _ServiceUnavailable,
-        TooManyRequests as _TooManyRequests,
-    )
+    from google.analytics.data_v1beta import types as _types
+    from google.api_core import exceptions as _exceptions
     from google.oauth2 import service_account as _service_account
+
+    _DateRange = _types.DateRange
+    _Dimension = _types.Dimension
+    _Metric = _types.Metric
+    _MetricType = _types.MetricType
+    _OrderBy = _types.OrderBy
+    _RunRealtimeReportRequest = _types.RunRealtimeReportRequest
+    _RunReportRequest = _types.RunReportRequest
+    _RunReportResponse = _types.RunReportResponse
+    _DeadlineExceeded = _exceptions.DeadlineExceeded
+    _GoogleAPICallError = _exceptions.GoogleAPICallError
+    _InternalServerError = _exceptions.InternalServerError
+    _ResourceExhausted = _exceptions.ResourceExhausted
+    _ServiceUnavailable = _exceptions.ServiceUnavailable
+    _TooManyRequests = _exceptions.TooManyRequests
 
     BetaAnalyticsDataClient = _Client
     DateRange, Dimension, Metric, MetricType, OrderBy = (
@@ -97,11 +106,26 @@ def _ensure_google_imports() -> None:
         InternalServerError,
         DeadlineExceeded,
     )
+    _GOOGLE_IMPORTS_READY = True
 
 
 # Suppress noisy google client logs — some MCP hosts treat stderr as fatal.
 logging.getLogger("google.auth").setLevel(logging.WARNING)
 logging.getLogger("google.analytics").setLevel(logging.WARNING)
+logger = logging.getLogger(__name__)
+
+_SENTRY_TRACES_SAMPLE_RATE = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.05"))
+
+sentry_sdk.init(
+    dsn=os.getenv("SENTRY_DSN") or None,
+    environment=os.getenv("APP_ENV", "development"),
+    release=os.getenv("GIT_SHA", "development"),
+    traces_sample_rate=_SENTRY_TRACES_SAMPLE_RATE,
+    send_default_pii=False,
+)
+# Constant `service` tag → attributable origin in the shared Sentry project
+# (all services share one DSN). Global scope applies it to every event.
+sentry_sdk.get_global_scope().set_tag("service", "ga4-mcp")
 
 mcp = FastMCP("ga4-server")
 
@@ -111,6 +135,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 GA4_CREDENTIALS_PATH = os.environ.get("GA4_CREDENTIALS_PATH")
 POSSIBLE_CREDENTIAL_PATHS = [
     GA4_CREDENTIALS_PATH,
+    os.environ.get("GSC_CREDENTIALS_PATH"),  # reuse GSC service account
     os.path.join(SCRIPT_DIR, "service_account_credentials.json"),
     os.path.join(os.getcwd(), "service_account_credentials.json"),
 ]
@@ -142,19 +167,21 @@ def _get_credentials() -> service_account.Credentials:
                     )
                 )
                 return _cached_credentials
-            except Exception as e:
-                logging.warning("Failed to load credentials from %s: %s", cred_path, e)
+            except Exception as e:  # noqa: BLE001 - try every configured credential path
+                logger.warning("Failed to load credentials from %s: %s", cred_path, e)
                 continue
     raise FileNotFoundError(
         "GA4 authentication failed. Please either:\n"
         "1. Set GA4_CREDENTIALS_PATH to your service account JSON, or\n"
-        "2. Place service_account_credentials.json in the ga4-mcp directory."
+        "2. Place service_account_credentials.json in the ga4-mcp directory.\n"
+        "3. The same JSON used for GSC works — just set GSC_CREDENTIALS_PATH."
     )
 
 
 def _get_client() -> BetaAnalyticsDataClient:
     """Get or create a cached GA4 Data API client."""
     global _cached_client
+    _ensure_google_imports()
     if _cached_client is not None:
         return _cached_client
     _cached_client = BetaAnalyticsDataClient(credentials=_get_credentials())
@@ -192,11 +219,17 @@ async def _acquire_token() -> None:
 _MAX_RETRIES = 3
 
 
+# _RETRYABLE is populated by _ensure_google_imports() (lazy import — see top of
+# file). It is always set before _with_retry runs, since tools call
+# _get_credentials() (which runs the loader) before any API call.
+
+
 async def _with_retry(fn: Any) -> Any:
     """Execute a GA4 API call with retry on 429/5xx errors.
 
     Retries up to 3 times with exponential backoff (2s, 4s, 8s).
     Only retries transient errors — auth and bad-request errors propagate immediately.
+    Token is acquired once before the first attempt; retries rely on backoff only.
     """
     await _acquire_token()
     last_exc: Exception | None = None
@@ -208,7 +241,7 @@ async def _with_retry(fn: Any) -> Any:
             if attempt == _MAX_RETRIES:
                 break
             backoff_s = 2.0 * (2**attempt)
-            logging.warning(
+            logger.warning(
                 "GA4 %s — backing off %.1fs (attempt %d/%d)",
                 type(e).__name__,
                 backoff_s,
@@ -300,7 +333,7 @@ def _error_response(error: Exception) -> str:
         return (
             f"Error: Permission denied for GA4 property.\n\n"
             f"The service account does not have access to this GA4 property.\n"
-            f"Fix: Go to GA4 Admin > Property Access Management > "
+            f"Fix: Go to GA4 Admin → Property Access Management → "
             f"Add the service account email as a Viewer.\n\n"
             f"Detail: {msg}"
         )
@@ -356,7 +389,7 @@ def _resolve_property_id(property_id: str = "") -> str:
 
 def _parse_date_range(days: int = 28) -> DateRange:
     """Create a DateRange for the last N days."""
-    end = datetime.now().date()
+    end = datetime.now(UTC).date()
     start = end - timedelta(days=days)
     return DateRange(
         start_date=start.strftime("%Y-%m-%d"), end_date=end.strftime("%Y-%m-%d")
@@ -385,7 +418,7 @@ async def ga4_list_properties() -> str:
             return (
                 "No GA4 accounts found for this service account.\n\n"
                 "Ensure the service account email has been added as a Viewer "
-                "in GA4 Admin > Account Access Management."
+                "in GA4 Admin → Account Access Management."
             )
 
         lines = ["GA4 Properties accessible by this service account:", ""]
@@ -400,7 +433,7 @@ async def ga4_list_properties() -> str:
         return "\n".join(lines)
     except FileNotFoundError as e:
         return str(e)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns safe API errors
         return _error_response(e)
 
 
@@ -454,7 +487,7 @@ async def ga4_get_report(
         return _format_report(response, title)
     except (FileNotFoundError, ValueError) as e:
         return str(e)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns safe API errors
         return _error_response(e)
 
 
@@ -499,7 +532,7 @@ async def ga4_get_top_pages(
         return _format_report(response, title)
     except (FileNotFoundError, ValueError) as e:
         return str(e)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns safe API errors
         return _error_response(e)
 
 
@@ -546,7 +579,7 @@ async def ga4_get_traffic_sources(
         return _format_report(response, title)
     except (FileNotFoundError, ValueError) as e:
         return str(e)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns safe API errors
         return _error_response(e)
 
 
@@ -591,7 +624,7 @@ async def ga4_get_conversions(
         return _format_report(response, title)
     except (FileNotFoundError, ValueError) as e:
         return str(e)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns safe API errors
         return _error_response(e)
 
 
@@ -640,7 +673,7 @@ async def ga4_get_realtime(
         return "\n".join(lines)
     except (FileNotFoundError, ValueError) as e:
         return str(e)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns safe API errors
         return _error_response(e)
 
 
@@ -664,7 +697,7 @@ async def ga4_compare_periods(
         pid = _resolve_property_id(property_id)
         client = _get_client()
 
-        end = datetime.now().date()
+        end = datetime.now(UTC).date()
         mid = end - timedelta(days=days)
         start = mid - timedelta(days=days)
 
@@ -730,11 +763,14 @@ async def ga4_compare_periods(
         return "\n".join(lines)
     except (FileNotFoundError, ValueError) as e:
         return str(e)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MCP tool boundary returns safe API errors
         return _error_response(e)
 
 
-# ── Entry point ──────────────────────────────────────────────
+def main() -> None:
+    """Start the MCP server using its stdio transport."""
+    mcp.run(transport="stdio")
+
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    main()

@@ -1,6 +1,9 @@
 __pycache__/
 *.pyc
 .venv/
+dist/
+build/
+*.egg-info/
 service_account_credentials.json
 token.json
 .env
